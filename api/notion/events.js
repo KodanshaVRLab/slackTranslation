@@ -16,8 +16,11 @@
 //     and links are kept. A flag on an indented line takes its whole entry.
 //   • Range: put ▶ in a line (NOTION_RANGE_START) → only the lines from
 //     there down to the flag are translated. "▶ one line 🇯🇵" = just that line.
-//   • Inside those tabs, edit one side and end a line with a flag → the
-//     other tab is re-translated from the side you edited.
+//   • Inside those tabs, the flag names the tab to rewrite: 🇬🇧 → the English
+//     tab is re-translated from the Japanese one, 🇯🇵 → the other way round
+//     (in either tab). Edit one side, end a line with the OTHER side's flag.
+//     A flag that would overwrite the entry's original language is refused
+//     with a comment; the same flag twice (🇯🇵🇯🇵) overwrites it anyway.
 //   • Restore: a line that is only ↩️ / restore / 復元 brings back translation
 //     tabs and lines deleted by accident on this page.
 //     "↩️ undo" / "↩️ 元に戻す" undoes the newest translation on the page: the
@@ -539,16 +542,27 @@ function parseRestore(text) {
   return null;
 }
 
+// "text 🇯🇵" → { lang: "JA" }. The same flag twice ("🇯🇵🇯🇵") = force: it may
+// overwrite an entry's original language (see handleBlock).
 function trailingFlag(text) {
   const t = text.trimEnd();
   for (const [flag, lang] of BLOCK_FLAGS) {
-    if (t.endsWith(flag)) return { flag, lang, only: t.slice(0, -flag.length).trim() === "" };
+    if (!t.endsWith(flag)) continue;
+    let rest = t.slice(0, -flag.length).trimEnd();
+    const force = rest.endsWith(flag);
+    if (force) rest = rest.slice(0, -flag.length);
+    return { flag, lang, force, only: rest.trim() === "" };
   }
   return null;
 }
 
-// Copy of richText without the trailing flag (and trailing whitespace)
+// Copy of richText without the trailing flag(s) (and trailing whitespace)
 function stripTrailingFlag(richText, flag) {
+  const once = stripOneFlag(richText, flag);
+  return plainText(once).trimEnd().endsWith(flag) ? stripOneFlag(once, flag) : once;
+}
+
+function stripOneFlag(richText, flag) {
   const rt = richText.map((r) => structuredClone(r));
   for (let i = rt.length - 1; i >= 0; i--) {
     const r = rt[i];
@@ -877,7 +891,7 @@ async function locate(block) {
         const lang = itemLang(it);
         if (lang) items[lang] = it;
       }
-      if (from && items.EN && items.JA) return { tab: { tabId: parent.id, items, from } };
+      if (from && items.EN && items.JA) return { tab: { tabId: parent.id, items, flaggedIn: from } };
       return { top };
     }
     // A tab item may not read back as a paragraph: keep climbing through it
@@ -889,10 +903,10 @@ async function locate(block) {
   return { top };
 }
 
-// Re-translate the other tab from the whole tab the person edited
-async function refreshTab(ctx, edits, skip) {
-  const to = ctx.from === "JA" ? "EN" : "JA";
-  const nodes = await loadTree(await listChildren(ctx.items[ctx.from].id), edits, skip);
+// Rewrite tab `to` as a translation of the whole other tab
+async function refreshTab(ctx, to, edits, skip) {
+  const from = to === "JA" ? "EN" : "JA";
+  const nodes = await loadTree(await listChildren(ctx.items[from].id), edits, skip);
   const flat = flattenTree(nodes);
   const rich = await translateRichList(flat.map((n) => n.rich), to);
   const byNode = new Map(flat.map((n, i) => [n, rich[i]]));
@@ -971,6 +985,37 @@ async function getBlockOrNull(id) {
   try {
     return await notionFetch(`/blocks/${id}`);
   } catch {
+    return null;
+  }
+}
+
+// The language the entry in this tab block was first written in (from the
+// log), or null when unknown — then nothing is protected.
+async function originalLang(tabId) {
+  if (!LOG_DB) return null;
+  try {
+    const rows = (await notionFetch(`/data_sources/${await logSourceId()}/query`, {
+      method: "POST",
+      body: JSON.stringify({
+        filter: { property: "Tab ID", rich_text: { equals: tabId } },
+        sorts: [{ timestamp: "created_time", direction: "ascending" }],
+        page_size: 20,
+      }),
+    })).results;
+    const row = rows.find((r) => !isRefreshRow(r));
+    if (!row) return null;
+    const source = rowText(row, "Source");
+    if (source === "EN" || source === "JA") return source;
+    // Older rows have no Source: look at the original lines themselves
+    // (several — a first line like "To：" says nothing about the language)
+    let text = "";
+    for (const id of idsOf(row.properties["Original IDs"]).slice(0, 10)) {
+      const b = await getBlockOrNull(id);
+      if (b) text += plainText(richOf(b)) + "\n";
+    }
+    return HAS_WORDS.test(text) ? detectLang(text) : null;
+  } catch (err) {
+    console.warn("could not read the original language:", err.message);
     return null;
   }
 }
@@ -1115,14 +1160,28 @@ async function handleBlock(blockId, pageId, botId) {
 
   const loc = await locate(block);
   if (loc.tab) {
+    // Inside our tabs the flag names the tab to REWRITE (like in comments):
+    // 🇬🇧 → the English tab is re-translated from the Japanese one, and
+    // 🇯🇵 → the other way round, whichever tab the flag was typed in.
+    const to = trig.lang;
+    const from = to === "JA" ? "EN" : "JA";
+    const editor = block.last_edited_by?.id;
+    const tell = (text) => pageNote(pageId, text,
+      { userId: editor !== botId ? editor : undefined, blockId: loc.tab.tabId });
     await removeFlag();
-    const { created, replaced } = await refreshTab(loc.tab, edits, skip);
+    // The entry's original language is never overwritten by accident
+    if (!trig.force && (await originalLang(loc.tab.tabId)) === to) {
+      await tell(
+        `⚠️ ${trig.flag} would overwrite the original ${LABEL_EN[to]} text with a translation of the ${LABEL_EN[from]} tab, so nothing was changed. ` +
+        `To update the ${LABEL_EN[from]} tab instead, use ${FLAG[from]}. To overwrite the original anyway, type ${trig.flag}${trig.flag}. / ` +
+        `${trig.flag} は原文の${LABEL_JA[to]}を${LABEL_JA[from]}タブの翻訳で上書きしてしまうため、何も変更していません。` +
+        `${LABEL_JA[from]}タブを更新するには ${FLAG[from]} を、それでも原文を上書きするには ${trig.flag}${trig.flag} と入力してください。`);
+      return;
+    }
+    const { created, replaced } = await refreshTab(loc.tab, to, edits, skip);
     // Original IDs of a refresh row = the old lines it replaced on purpose
     await logTranslation(pageId, REFRESH_TITLE, loc.tab.tabId, created, replaced);
-    const to = loc.tab.from === "JA" ? "EN" : "JA";
-    const editor = block.last_edited_by?.id;
-    await pageNote(pageId, `🔄 ${LABEL_EN[to]} tab updated / ${LABEL_JA[to]}タブを更新しました`,
-      { userId: editor !== botId ? editor : undefined, blockId: loc.tab.tabId });
+    await tell(`🔄 ${LABEL_EN[to]} tab updated from the ${LABEL_EN[from]} tab / ${LABEL_JA[from]}タブから${LABEL_JA[to]}タブを更新しました`);
     return;
   }
 
