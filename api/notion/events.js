@@ -655,28 +655,81 @@ async function translateRich(richText, lang) {
 // returning request-shaped rich text per block. Blocks without words are
 // copied as they are. Falls back to one call per block if the markers
 // don't come back intact.
+const styleKey = (rt) =>
+  rt.type === "text" && !rt.annotations?.code
+    ? JSON.stringify([rt.annotations || {}, rt.text.link?.url || null])
+    : null;
+
+// Notion often splits one coloured phrase into several runs with the same
+// style: join them, so the model gets fewer tags to carry over.
+function mergeRuns(richText) {
+  const out = [];
+  for (const rt of richText) {
+    const prev = out[out.length - 1];
+    const key = styleKey(rt);
+    if (prev && key && key === styleKey(prev)) {
+      const content = prev.text.content + rt.text.content;
+      out[out.length - 1] = { ...prev, text: { ...prev.text, content }, plain_text: content };
+    } else out.push(rt);
+  }
+  return out;
+}
+
+// A line that is styled as a whole (all red, all bold…) is translated as plain
+// text and re-styled afterwards: no tags for the model to lose.
+function wholeLineStyle(rich) {
+  return rich.length === 1 && styleKey(rich[0]) && !isPlainStyle(rich[0].annotations) ? rich[0] : null;
+}
+
+const applyStyle = (richOut, style) =>
+  richOut.map((r) =>
+    r.type === "text"
+      ? { type: "text", text: { content: r.text.content, link: style.text.link }, annotations: style.annotations }
+      : r
+  );
+
+// Every <s id> of the block came back as a pair?
+const keptAllStyles = (sourceText, outText) =>
+  [...sourceText.matchAll(/<s id="(\d+)">/g)].every(([, id]) =>
+    new RegExp(`<s id="${id}">[\\s\\S]*?</s>`).test(outText));
+
 async function translateRichList(list, lang) {
-  const out = list.map((rich) => rich.map(toRequestRT));
-  const idx = list.map((rich, i) => i).filter((i) => HAS_WORDS.test(plainText(list[i])));
+  const merged = list.map(mergeRuns);
+  const out = merged.map((rich) => rich.map(toRequestRT));
+  const idx = merged.map((rich, i) => i).filter((i) => HAS_WORDS.test(plainText(merged[i])));
   if (!idx.length) return out;
 
   const tokens = [];
-  const source = idx
-    .map((i, n) => `<b id="${n}"/>\n${richTextToTagged(list[i], tokens).text}`)
-    .join("\n\n");
+  const whole = {};
+  const sources = idx.map((i) => {
+    whole[i] = wholeLineStyle(merged[i]);
+    return whole[i] ? whole[i].text.content : richTextToTagged(merged[i], tokens).text;
+  });
+  const source = sources.map((s, n) => `<b id="${n}"/>\n${s}`).join("\n\n");
   const result = await translate(source, lang, COMMENT_SYSTEM_PROMPT, 16000);
   const parts = result.text.split(/<b id="(\d+)"\s*\/>/);
   const got = {};
   for (let p = 1; p < parts.length; p += 2) got[Number(parts[p])] = parts[p + 1].trim();
 
+  const one = async (i) => {
+    const r = await translateRich(merged[i], lang);
+    return whole[i] ? applyStyle(r, whole[i]) : r;
+  };
   if (!result.truncated && idx.every((_, n) => n in got)) {
-    idx.forEach((i, n) => (out[i] = taggedToRichText(got[n], tokens)));
-    const styled = (source.match(/<s id="/g) || []).length;
-    const kept = (result.text.match(/<s id="\d+">[\s\S]*?<\/s>/g) || []).length;
-    if (kept < styled) console.warn(`formatting tags lost: ${kept}/${styled} kept`);
+    for (const [n, i] of idx.entries()) {
+      if (whole[i]) {
+        out[i] = applyStyle(taggedToRichText(got[n], []), whole[i]);
+      } else if (keptAllStyles(sources[n], got[n])) {
+        out[i] = taggedToRichText(got[n], tokens);
+      } else {
+        // The model dropped a colour / bold tag: retry this line on its own
+        console.warn(`formatting tags lost in line ${n}, retrying it alone`);
+        out[i] = await one(i);
+      }
+    }
   } else {
     console.warn("block markers lost, translating block by block");
-    for (const i of idx) out[i] = await translateRich(list[i], lang);
+    for (const i of idx) out[i] = await one(i);
   }
   return out;
 }
